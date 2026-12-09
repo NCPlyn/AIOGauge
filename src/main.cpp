@@ -950,14 +950,6 @@ void setupWebServer() {
   });
   server.addHandler(&ws);
 
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(LittleFS, "/index.html", "text/html");
-  });
-
-  server.on("/live", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(LittleFS, "/live.html", "text/html");
-  });
-
   server.on("/log", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/plain", logBuffer ? logBuffer : "(log buffer not allocated)");
   });
@@ -1108,6 +1100,8 @@ void setupWebServer() {
     }
     request->send(200, "application/json", "{\"ok\":true}");
   });
+  
+  server.serveStatic("/", LittleFS, "/").setDefaultFile("index.html");
 
   ElegantOTA.begin(&server); //adds the /update page
   server.begin();
