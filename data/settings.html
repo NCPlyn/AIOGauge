@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIOGauge · Settings</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <div style="text-align:center;">
+    <h1>AIOGauge</h1>
+  </div>
+  <div class="nav">
+    <a href="index.html">Graph</a>
+    <a href="settings.html" class="active">Settings</a>
+    <a href="live.html">Live</a>
+    <a href="log">Logs</a>
+    <a href="update">OTA</a>
+  </div>
+
+  <h2>Settings</h2>
+  <div class="settings" id="settings">
+    <div class="row"><label for="aTemp">Temp alarm</label><input id="aTemp" type="number" step="1"></div>
+    <div class="row"><label for="aPress">Press alarm</label><input id="aPress" type="number" step="0.1"></div>
+    <div class="row"><label for="tSens">Temp sensor</label>
+      <select id="tSens">
+        <option value="0">PST-F 1 · -40…150 °C</option>
+        <option value="1">PST-F 2 · -40…140 °C</option>
+      </select>
+    </div>
+    <div class="row"><label for="pSens">Pressure sensor</label>
+      <select id="pSens">
+        <option value="400">PST-F 1 · 10 bar (400 mV/bar)</option>
+        <option value="14.3">PST-F 2 · 280 bar (14.3 mV/bar)</option>
+        <option value="11.43">PST-F 2 · 350 bar (11.43 mV/bar)</option>
+      </select>
+    </div>
+    <div class="row"><label for="uPSI">Use PSI</label><input id="uPSI" type="checkbox"></div>
+    <div class="row"><label for="uImp">Use imperial</label><input id="uImp" type="checkbox"></div>
+    <div class="row"><label for="invrt">Invert output</label><input id="invrt" type="checkbox"></div>
+    <div class="row"><label for="eBuzz">Alarm buzzer</label><input id="eBuzz" type="checkbox"></div>
+    <div class="row"><label for="eDrag">Drag mode</label><input id="eDrag" type="checkbox"></div>
+    <div class="row"><label for="tftOn">TFT display</label><input id="tftOn" type="checkbox"></div>
+    <div class="row"><label for="tftRot">Screen rotation</label>
+      <select id="tftRot">
+        <option value="0">0°</option>
+        <option value="1">90°</option>
+        <option value="2">180°</option>
+        <option value="3">270°</option>
+      </select>
+    </div>
+    <div class="row"><label for="bright">Brightness</label><input id="bright" type="number" min="2" max="100" step="2"></div>
+    <div class="actions">
+      <button id="saveBtn" type="button">Save</button>
+      <span id="saveMsg"></span>
+    </div>
+  </div>
+
+  <h2>G-force</h2>
+  <div class="settings">
+    <p class="hint">Park and hold still, then accelerate in a straight line. The gauge shows each step.</p>
+    <p id="gCalMsg" class="hint">Checking…</p>
+    <div class="actions">
+      <button id="gCalBtn" type="button">Calibrate G</button>
+      <button id="gCalClearBtn" class="secondary" type="button">Clear</button>
+    </div>
+  </div>
+
+  <h2>GPS command</h2>
+  <div class="settings">
+    <div class="gps-row">
+      <input id="gpsCmd" type="text" placeholder="$PCAS00*01" autocomplete="off" spellcheck="off" autocapitalize="off">
+      <button id="gpsSendBtn" type="button">Send</button>
+    </div>
+    <p class="hint">CASIC NMEA to the GPS UART. Checksum (*HH) is added if you omit it.</p>
+    <ul class="gps-presets">
+      <li>
+        <code>$PCAS04,3*1A</code>
+        <span>GPS + BDS</span>
+        <button type="button" class="secondary gps-copy" data-cmd="$PCAS04,3*1A">Copy</button>
+      </li>
+      <li>
+        <code>$PCAS11,7*1A</code>
+        <span>Airborne &lt;4g</span>
+        <button type="button" class="secondary gps-copy" data-cmd="$PCAS11,7*1A">Copy</button>
+      </li>
+    </ul>
+    <p id="gpsMsg"></p>
+  </div>
+</main>
+
+<script>
+let settings = {};
+
+function $(id) { return document.getElementById(id); }
+
+const PRESS_PRESETS = [
+  { value: '400', mv: 400 },
+  { value: '14.3', mv: 14.3 },
+  { value: '11.43', mv: 11.43 }
+];
+
+function pressPresetValue(mv) {
+  const n = Number(mv);
+  let best = PRESS_PRESETS[0].value;
+  let bestDiff = Infinity;
+  for (const p of PRESS_PRESETS) {
+    const d = Math.abs(p.mv - n);
+    if (d < bestDiff) {
+      bestDiff = d;
+      best = p.value;
+    }
+  }
+  return best;
+}
+
+async function loadSettings() {
+  const r = await fetch('/api/settings');
+  settings = await r.json();
+  $('aTemp').value = settings.aTemp;
+  $('aPress').value = settings.aPress;
+  $('pSens').value = pressPresetValue(settings.pSens);
+  $('tSens').value = String(Number(settings.tSens) === 1 ? 1 : 0);
+  $('uImp').checked = !!settings.uImp;
+  $('uPSI').checked = !!settings.uPSI;
+  $('invrt').checked = !!settings.invrt;
+  $('eBuzz').checked = !!settings.eBuzz;
+  $('eDrag').checked = !!settings.eDrag;
+  $('tftOn').checked = settings.tftOn !== false;
+  const rot = Number(settings.tftRot);
+  $('tftRot').value = (rot >= 0 && rot <= 3) ? String(rot) : '0';
+  $('bright').value = settings.bright;
+}
+
+async function saveSettings() {
+  const body = new URLSearchParams();
+  body.set('aTemp', $('aTemp').value);
+  body.set('aPress', $('aPress').value);
+  body.set('pSens', $('pSens').value);
+  body.set('tSens', $('tSens').value);
+  body.set('uImp', $('uImp').checked ? 'true' : 'false');
+  body.set('uPSI', $('uPSI').checked ? 'true' : 'false');
+  body.set('invrt', $('invrt').checked ? 'true' : 'false');
+  body.set('eBuzz', $('eBuzz').checked ? 'true' : 'false');
+  body.set('eDrag', $('eDrag').checked ? 'true' : 'false');
+  body.set('tftOn', $('tftOn').checked ? 'true' : 'false');
+  body.set('tftRot', $('tftRot').value);
+  body.set('bright', $('bright').value);
+  try {
+    const r = await fetch('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    $('saveMsg').textContent = r.ok ? 'Saved' : 'Save failed';
+  } catch (e) {
+    $('saveMsg').textContent = 'Save failed';
+  }
+  setTimeout(() => { $('saveMsg').textContent = ''; }, 2000);
+}
+
+async function sendGpsCmd() {
+  const raw = $('gpsCmd').value.trim();
+  if (!raw) {
+    $('gpsMsg').textContent = 'Enter a command';
+    $('gpsMsg').className = 'err';
+    return;
+  }
+  $('gpsSendBtn').disabled = true;
+  $('gpsMsg').className = '';
+  $('gpsMsg').textContent = 'Sending…';
+  try {
+    const body = new URLSearchParams();
+    body.set('cmd', raw);
+    const r = await fetch('/api/gps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString()
+    });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) {
+      $('gpsMsg').textContent = 'Sent ' + (j.sent || raw);
+      $('gpsMsg').className = 'ok';
+    } else {
+      $('gpsMsg').textContent = 'Failed: ' + (j.error || r.status);
+      $('gpsMsg').className = 'err';
+    }
+  } catch (e) {
+    $('gpsMsg').textContent = String(e);
+    $('gpsMsg').className = 'err';
+  }
+  $('gpsSendBtn').disabled = false;
+}
+
+let gCalTimer = null;
+let gCalWatchUntil = 0;
+
+function gCalRunning(state) {
+  return state === 'still' || state === 'accel' || state === 'done' || state === 'fail';
+}
+
+async function refreshGCal() {
+  try {
+    const r = await fetch('/api/gcal');
+    const j = await r.json();
+    $('gCalMsg').textContent = j.msg || '';
+    const busy = j.state === 'still' || j.state === 'accel';
+    $('gCalBtn').textContent = busy ? 'Cancel' : 'Calibrate G';
+    $('gCalBtn').disabled = false;
+    $('gCalClearBtn').disabled = busy;
+    const watch = Date.now() < gCalWatchUntil;
+    if (gCalRunning(j.state) || watch) {
+      if (!gCalTimer) gCalTimer = setInterval(refreshGCal, 500);
+    } else if (gCalTimer) {
+      clearInterval(gCalTimer);
+      gCalTimer = null;
+    }
+  } catch (e) {
+    $('gCalMsg').textContent = 'G calibration unavailable';
+  }
+}
+
+async function gCalAction(action) {
+  gCalWatchUntil = action === 'start' ? Date.now() + 3000 : 0;
+  await fetch('/api/gcal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'action=' + action
+  });
+  await refreshGCal();
+}
+
+$('saveBtn').addEventListener('click', saveSettings);
+$('gCalBtn').addEventListener('click', () => {
+  gCalAction($('gCalBtn').textContent === 'Cancel' ? 'cancel' : 'start');
+});
+$('gCalClearBtn').addEventListener('click', () => gCalAction('clear'));
+$('gpsSendBtn').addEventListener('click', sendGpsCmd);
+$('gpsCmd').addEventListener('keydown', e => { if (e.key === 'Enter') sendGpsCmd(); });
+document.querySelectorAll('.gps-copy').forEach(btn => {
+  btn.addEventListener('click', async () => {
+    const cmd = btn.getAttribute('data-cmd');
+    $('gpsCmd').value = cmd;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      $('gpsMsg').textContent = 'Copied ' + cmd + ' — press Send';
+      $('gpsMsg').className = 'ok';
+    } catch (e) {
+      $('gpsMsg').textContent = 'Filled ' + cmd + ' — press Send';
+      $('gpsMsg').className = '';
+    }
+  });
+});
+
+loadSettings().catch(e => { $('saveMsg').textContent = String(e); });
+refreshGCal();
+</script>
+</body>
+</html>

@@ -6,20 +6,22 @@ PCB fix:
 - add resistor to temp (4.7k-5V)
 - louder buzzer/tranzistor
 - ESP32S3 without module + antenna (https://files.waveshare.com/wiki/ESP32-S3-Zero/ESP32-S3-Zero-Sch.pdf)
-- relocate gps to back?
-Write down sensor pinout to cable to PCB
+- relocate gps to back?/different faster?
+- Write down sensor pinout to cable to PCB
 */
 
 // ----- User Settings ----- (350, loads that if not saved)
 int alarmTemp = 130; //above this temperature is alarm
 float alarmPress = 1.0; //below this pressure is alarm
 float pressSensMvPerBar = 400.0f; // PST-F 1 10 bar; web presets: 400 / 14.3 / 11.43
+int tempSensType = 0; //0 = PST-F 1 (-40..150C), 1 = PST-F 2 (-40..140C)
 bool useImperial = false; //true for imperial, false for metric
 bool usePSI = false; //true for PSI, false for bar
 bool invertOutput = false; //true for pressureOutput = normally floating
 bool buzzerEna = true; //enable or disable
 bool dragEna = false; //enable or disable
 bool tftEnabled = true; //physical TFT on/off (phone can be the screen)
+int tftRotation = 0; //TFT_eSPI rotation 0-3
 
 //GPS Serial1 = ESP TX->17 (to GPS RXD), ESP RX<-18 (from GPS TXD)
 //ADC I2C = SDA8, SCL9 via level shifter
@@ -60,7 +62,8 @@ LSM6DS3 myIMU(I2C_MODE, 0x6A);
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
 
-uint16_t colorTemp = 0x0000, colorPress = 0x0000, dragTime = 0, valupdate = 0, dragStart = 0, color;
+uint16_t colorTemp = 0x0000, colorPress = 0x0000, dragTime = 0, color;
+unsigned long valupdate = 0, dragStart = 0;
 bool gpsReady = false, lastOPval = false;
 volatile bool tftPowerPending = false;
 #define GPS_CMD_MAX 128
@@ -94,11 +97,28 @@ unsigned long dragShowCurrent = 0;
 unsigned long dragShowBest = 0;
 bool dragShowNewBest = false;
 
+// G-force calibration. gHat is up while parked; fwdHat is the horizontal reading while speeding up. Lateral is derived from the cross product.
+struct GVec { float x, y, z; };
+bool gCalValid = false;
+GVec gHat = {0, 0, 1};
+GVec fwdHat = {0, 0, 1};
+volatile uint8_t gCalCmd = 0; // 1 start, 2 cancel, 3 clear
+uint8_t gCalState = 0;        // 0 idle, 1 still, 2 accel, 3 done, 4 fail
+const char *gCalMsg = "Not calibrated";
+const uint8_t GCAL_IDLE = 0, GCAL_STILL = 1, GCAL_ACCEL = 2, GCAL_DONE = 3, GCAL_FAIL = 4;
+
 void drawCenterText(int centerX, int centerY, int textSize, uint16_t fColor, uint16_t bColor, String text);
 void drawUI();
 void TFT_SET_BL(uint8_t Value);
 void applyTftPower();
 void showDragOverlay();
+bool gCalBusy();
+void showGCalScreen();
+void restoreGaugeFace();
+void loadGCal();
+void serviceGCal(float ax, float ay, float az);
+void applyCalibratedG(float ax, float ay, float az);
+String gCalToJson();
 String liveToJson();
 String formatDragMs(unsigned long ms);
 
@@ -107,9 +127,11 @@ const float pullupResistor = 4600.0; //Pull-up resistor (ohms)
 const float supplyVoltage = 5.0; //Supply voltage for the sensor circuit
 
 // Temperature/Resistance Lookup table
-const int tableSize = 16;
-float temperatureTable[tableSize] = { -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110 };
-float resistanceTable[tableSize]  = { 44864, 25524, 15067, 9195, 5784, 3740, 2480, 1683, 1167, 824, 594, 434.9, 323.4, 244, 186.6, 144.5 };
+const int tableSize = 20;
+float temperatureTable[tableSize] = { -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150 };
+float resistanceTable[tableSize]  = { 44864, 25524, 15067, 9195, 5784, 3740, 2480, 1683, 1167, 824, 594, 434.9, 323.4, 244, 186.6, 144.5, 113.3, 89.9, 71.9, 58.1 };
+float temperatureTable2[tableSize] = { -40, -30, -20, -10, 0, 10, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140 };
+float resistanceTable2[tableSize]  = { 243241, 135753, 78716, 47258, 29287, 18684, 12240, 10000, 8218, 5642, 3955, 2826, 2055, 1519, 1141, 868.4, 669.9, 523.2, 413.3, 330.0 };
 
 // ----- Pressure Sensor Parameters -----
 // 0.5 V offset at 0 bar, ratiometric to 5 V. Scale is pressSensMvPerBar (web setting).
@@ -120,18 +142,21 @@ const float PRESS_OFFSET_V = 0.5f;
 
 // Function to linearly interpolate the temperature based on sensor resistance
 float interpolateTemperature(float resistance) {
-  if (resistance>resistanceTable[0]) { //Check for out-of-range values
-    return temperatureTable[0];
+  //Pick the lookup table for the selected sensor (0 = PST-F 1, 1 = PST-F 2)
+  const float *tTable = (tempSensType == 1) ? temperatureTable2 : temperatureTable;
+  const float *rTable = (tempSensType == 1) ? resistanceTable2 : resistanceTable;
+  if (resistance>rTable[0]) { //Check for out-of-range values
+    return tTable[0];
   }
-  if (resistance<resistanceTable[tableSize-1]) {
-    return temperatureTable[tableSize-1];
+  if (resistance<rTable[tableSize-1]) {
+    return tTable[tableSize-1];
   }
   for (int i = 0; i < tableSize - 1; i++) { //Find the segment in the table
-    if (resistance <= resistanceTable[i] && resistance >= resistanceTable[i + 1]) {
-      float t1 = temperatureTable[i];
-      float t2 = temperatureTable[i + 1];
-      float r1 = resistanceTable[i];
-      float r2 = resistanceTable[i + 1];
+    if (resistance <= rTable[i] && resistance >= rTable[i + 1]) {
+      float t1 = tTable[i];
+      float t2 = tTable[i + 1];
+      float r1 = rTable[i];
+      float r2 = rTable[i + 1];
       return t1 + (t2 - t1) * ((resistance - r1) / (r2 - r1)); //Linear interpolation formula
     }
   }
@@ -189,9 +214,12 @@ void invalidateGaugeCaches() {
 }
 
 void applyTftPower() {
+  tft.setRotation(tftRotation & 3);
   if (tftEnabled) {
     TFT_SET_BL((uint8_t)bright);
-    if (dragShowUntil != 0) {
+    if (gCalBusy()) {
+      showGCalScreen();
+    } else if (dragShowUntil != 0) {
       showDragOverlay();
     } else {
       tft.fillScreen(TFT_BLACK);
@@ -220,7 +248,8 @@ bool gpsBaudIsValid(uint32_t timeoutMs) {
 
 //Sends the CASIC config strings to reconfigure the ATGM336H module.
 void sendGPSConfig() {
-  Serial1.println("$PCAS04,1*18"); //GPS only (no BDS/GLONASS)
+  //Serial1.println("$PCAS04,1*18"); //GPS only (no BDS/GLONASS)
+  Serial1.println("$PCAS04,3*1A"); // GPS + BDS
   delay(100);
   Serial1.println("$PCAS11,3*1E"); //automotive mode
   delay(100);
@@ -255,7 +284,7 @@ void flushGpsCmd() {
   gpsCmdPending = false;
 }
 
-//Detects current module state and gets it (and our UART) onto 115200/10Hz/GPS-only.
+//Detects current module state and gets it (and our UART) onto 115200/10Hz/GPS+BDS.
 void setupGPS() {
   //Assume normal operating state first: 115200
   Serial1.begin(115200, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
@@ -697,6 +726,40 @@ void drawG(float fG, float sG) {
   tft.fillCircle(lastDot[0], lastDot[1], 5, TFT_RED);
 }
 
+//Hold the nearest whole degree when the reading sits on a boundary
+long stableDisplayTemp(float raw, bool imper) {
+  const float snap = 0.20f;
+  const float release = 0.35f;
+  static bool lastImper = false;
+  static bool snapped = false;
+  static long held = 0;
+
+  if (imper != lastImper) {
+    snapped = false;
+    lastImper = imper;
+  }
+  if (isnan(raw)) {
+    return 0;
+  }
+
+  long nearest = (long)(raw + (raw >= 0.0f ? 0.5f : -0.5f));
+  float dist = raw - (float)nearest;
+  if (dist < 0.0f) {
+    dist = -dist;
+  }
+
+  if (dist <= snap) {
+    held = nearest;
+    snapped = true;
+    return held;
+  }
+  if (snapped && nearest == held && dist < release) {
+    return held;
+  }
+  snapped = false;
+  return (long)raw;
+}
+
 // ----- Combined sensors funcs -----
 // ----- Temperature Sensor on ADS1115 Channel 0 -----
 long getTemp(bool imper) {
@@ -704,21 +767,52 @@ long getTemp(bool imper) {
   //Interpolate & return temperature from the resistance value
   float sensorTemperature = interpolateTemperature(sensorResistance);
   if(imper) {
-    return (long)((sensorTemperature * 9.0 / 5.0) + 32);
-  } else {
-    return (long)sensorTemperature;
+    sensorTemperature = (sensorTemperature * 9.0f / 5.0f) + 32.0f;
   }
+  return stableDisplayTemp(sensorTemperature, imper);
+}
+
+//Fast average of oil-pressure ripple (~0.4s).
+float smoothPressBar(float sample) {
+  static float avg = NAN;
+  const float alpha = 0.25f;
+  if (isnan(sample)) {
+    return isnan(avg) ? 0.0f : avg;
+  }
+  if (isnan(avg)) {
+    avg = sample;
+  } else {
+    avg += alpha * (sample - avg);
+  }
+  return avg;
+}
+
+float stableDisplayPress(float raw, float step) {
+  static float held = NAN;
+  static float lastStep = 0;
+  if (!(step > 0.0f) || isnan(raw)) {
+    return 0;
+  }
+  if (lastStep != step || isnan(held)) {
+    lastStep = step;
+    held = roundf(raw / step) * step;
+    return held;
+  }
+  if (raw >= held + step * 0.6f || raw <= held - step * 0.6f) {
+    held = roundf(raw / step) * step;
+  }
+  return held;
 }
 
 // ----- Pressure Sensor on ADS1115 Channel 1 -----
 float getPress(bool PSI) {
   float volts = ads.computeVolts(ads.readADC_SingleEnded(1));
   float pressure_bar = (volts - PRESS_OFFSET_V) / (pressSensMvPerBar * 0.001f);
-  if(PSI) {
-    return (round(pressure_bar * 145.038f) / 10.0); // in PSI, 1 decimal
-  } else {
-    return pressure_bar;
+  pressure_bar = smoothPressBar(pressure_bar);
+  if (PSI) {
+    return stableDisplayPress(pressure_bar * 14.5038f, 1.0f);
   }
+  return stableDisplayPress(pressure_bar, 0.1f);
 }
 
 // ----- GPS Speed -----
@@ -739,12 +833,14 @@ void saveSettings() {
   preferences.putInt("aTemp",alarmTemp);
   preferences.putFloat("aPress",alarmPress);
   preferences.putFloat("pSens",pressSensMvPerBar);
+  preferences.putInt("tSens",tempSensType);
   preferences.putBool("uImp",useImperial);
   preferences.putBool("uPSI",usePSI);
   preferences.putBool("invrt",invertOutput);
   preferences.putBool("eBuzz",buzzerEna);
   preferences.putBool("eDrag",dragEna);
   preferences.putBool("tftOn",tftEnabled);
+  preferences.putUChar("tftRot", tftRotation);
   preferences.putInt("bright",bright);
   preferences.putULong("dragTime",dragTime);
   preferences.end();
@@ -755,12 +851,14 @@ String settingsToJson() {
   j += "\"aTemp\":" + String(alarmTemp) + ",";
   j += "\"aPress\":" + String(alarmPress, 1) + ",";
   j += "\"pSens\":" + String(pressSensMvPerBar, 2) + ",";
+  j += "\"tSens\":" + String(tempSensType) + ",";
   j += "\"uImp\":" + String(useImperial ? "true" : "false") + ",";
   j += "\"uPSI\":" + String(usePSI ? "true" : "false") + ",";
   j += "\"invrt\":" + String(invertOutput ? "true" : "false") + ",";
   j += "\"eBuzz\":" + String(buzzerEna ? "true" : "false") + ",";
   j += "\"eDrag\":" + String(dragEna ? "true" : "false") + ",";
   j += "\"tftOn\":" + String(tftEnabled ? "true" : "false") + ",";
+  j += "\"tftRot\":" + String(tftRotation) + ",";
   j += "\"bright\":" + String(bright) + ",";
   j += "\"dragTime\":" + String(dragTime);
   j += "}";
@@ -883,6 +981,12 @@ void setupWebServer() {
         pressSensMvPerBar = mv;
       }
     }
+    if (request->hasParam("tSens", true)) {
+      int ts = request->getParam("tSens", true)->value().toInt();
+      if (ts == 0 || ts == 1) {
+        tempSensType = ts;
+      }
+    }
     if (request->hasParam("uImp", true))
       useImperial = request->getParam("uImp", true)->value() == "1" || request->getParam("uImp", true)->value() == "true";
     if (request->hasParam("uPSI", true))
@@ -897,6 +1001,13 @@ void setupWebServer() {
       bool next = request->getParam("tftOn", true)->value() == "1" || request->getParam("tftOn", true)->value() == "true";
       if (next != tftEnabled) {
         tftEnabled = next;
+        tftPowerPending = true;
+      }
+    }
+    if (request->hasParam("tftRot", true)) {
+      int rot = request->getParam("tftRot", true)->value().toInt();
+      if (rot >= 0 && rot <= 3 && (uint8_t)rot != tftRotation) {
+        tftRotation = (uint8_t)rot;
         tftPowerPending = true;
       }
     }
@@ -978,6 +1089,26 @@ void setupWebServer() {
     }
   });
 
+  server.on("/api/gcal", HTTP_GET, [](AsyncWebServerRequest *request) {
+    request->send(200, "application/json", gCalToJson());
+  });
+
+  server.on("/api/gcal", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!request->hasParam("action", true)) {
+      request->send(400, "application/json", "{\"ok\":false,\"error\":\"missing action\"}");
+      return;
+    }
+    String action = request->getParam("action", true)->value();
+    if (action == "start") gCalCmd = 1;
+    else if (action == "cancel") gCalCmd = 2;
+    else if (action == "clear") gCalCmd = 3;
+    else {
+      request->send(400, "application/json", "{\"ok\":false,\"error\":\"bad action\"}");
+      return;
+    }
+    request->send(200, "application/json", "{\"ok\":true}");
+  });
+
   ElegantOTA.begin(&server); //adds the /update page
   server.begin();
   logPrint("Web server + OTA ready");
@@ -996,6 +1127,285 @@ void drawUI() {
   drawCenterText(145, 130, 1, TFT_LIGHTGREY, TFT_BLACK, "G");
   drawCenterText(96, 224, 1, TFT_WHITE, TFT_BLACK, "GPS");
   drawCenterText(144, 224, 1, TFT_WHITE, TFT_BLACK, "Gyro");
+}
+
+bool gCalBusy() {
+  return gCalState != GCAL_IDLE;
+}
+
+void showGCalScreen() {
+  if (!tftEnabled) return;
+  tft.fillScreen(TFT_BLACK);
+  tft.setFreeFont(FSS9);
+  tft.setTextPadding(0);
+  drawCenterText(120, 100, 1, TFT_WHITE, TFT_BLACK, "G calibration");
+  drawCenterText(120, 140, 1, TFT_WHITE, TFT_BLACK, gCalMsg);
+}
+
+void restoreGaugeFace() {
+  if (!tftEnabled) return;
+  if (dragShowUntil != 0 && (long)(millis() - dragShowUntil) < 0) {
+    showDragOverlay();
+  } else {
+    tft.fillScreen(TFT_BLACK);
+    drawUI();
+    invalidateGaugeCaches();
+  }
+}
+
+static float gDot(GVec a, GVec b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static float gLen(GVec a) {
+  return sqrtf(gDot(a, a));
+}
+
+static GVec gNorm(GVec a) {
+  float n = gLen(a);
+  if (n < 1e-4f) return {0, 0, 0};
+  return {a.x / n, a.y / n, a.z / n};
+}
+
+static GVec gCross(GVec a, GVec b) {
+  return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+
+static GVec gRemoveUp(GVec a) {
+  float d = gDot(a, gHat);
+  return {a.x - gHat.x * d, a.y - gHat.y * d, a.z - gHat.z * d};
+}
+
+static bool gCalVectorsOk() {
+  if (fabsf(gLen(gHat) - 1.0f) > 0.2f) return false;
+  if (fabsf(gLen(fwdHat) - 1.0f) > 0.2f) return false;
+  if (fabsf(gDot(gHat, fwdHat)) > 0.5f) return false;
+  return true;
+}
+
+void loadGCal() {
+  preferences.begin("settings", true);
+  gCalValid = preferences.getBool("gCal", false);
+  gHat.x = preferences.getFloat("gGx", 0);
+  gHat.y = preferences.getFloat("gGy", 0);
+  gHat.z = preferences.getFloat("gGz", 1);
+  fwdHat.x = preferences.getFloat("gFx", 0);
+  fwdHat.y = preferences.getFloat("gFy", 0);
+  fwdHat.z = preferences.getFloat("gFz", 1);
+  preferences.end();
+  if (!gCalValid || !gCalVectorsOk()) {
+    gCalValid = false;
+  }
+  gCalMsg = gCalValid ? "Calibrated" : "Not calibrated";
+}
+
+void saveGCal() {
+  preferences.begin("settings", false);
+  preferences.putBool("gCal", gCalValid);
+  preferences.putFloat("gGx", gHat.x);
+  preferences.putFloat("gGy", gHat.y);
+  preferences.putFloat("gGz", gHat.z);
+  preferences.putFloat("gFx", fwdHat.x);
+  preferences.putFloat("gFy", fwdHat.y);
+  preferences.putFloat("gFz", fwdHat.z);
+  preferences.end();
+}
+
+void applyCalibratedG(float ax, float ay, float az) {
+  if (!gCalValid) {
+    fG = az;
+    sG = ax;
+    return;
+  }
+  GVec h = gRemoveUp({ax, ay, az});
+  GVec right = gCross(gHat, fwdHat);
+  if (gLen(right) < 0.5f) {
+    fG = az;
+    sG = ax;
+    return;
+  }
+  right = gNorm(right);
+  fG = gDot(h, fwdHat);
+  sG = gDot(h, right);
+}
+
+static const char *gCalStateName() {
+  switch (gCalState) {
+    case GCAL_STILL: return "still";
+    case GCAL_ACCEL: return "accel";
+    case GCAL_DONE: return "done";
+    case GCAL_FAIL: return "fail";
+    default: return "idle";
+  }
+}
+
+String gCalToJson() {
+  String j = "{";
+  j += "\"state\":\"" + String(gCalStateName()) + "\",";
+  j += "\"msg\":\"" + String(gCalMsg) + "\",";
+  j += "\"valid\":" + String(gCalValid ? "true" : "false");
+  j += "}";
+  return j;
+}
+
+static GVec gStillSum, gStillMin, gStillMax;
+static int gStillCount = 0;
+static GVec gAccelSum;
+static int gAccelCount = 0;
+static unsigned long gCalDeadline = 0;
+static unsigned long gCalHoldUntil = 0;
+
+static void gCalResetStill() {
+  gStillSum = {0, 0, 0};
+  gStillCount = 0;
+  gStillMin = {99, 99, 99};
+  gStillMax = {-99, -99, -99};
+}
+
+static void gCalBeginStill() {
+  gCalState = GCAL_STILL;
+  gCalMsg = "Hold still";
+  gCalDeadline = millis() + 20000;
+  gCalResetStill();
+  if (tftEnabled) showGCalScreen();
+}
+
+static void gCalBeginAccel() {
+  gCalState = GCAL_ACCEL;
+  gCalMsg = "Accelerate straight";
+  gCalDeadline = millis() + 30000;
+  gAccelSum = {0, 0, 0};
+  gAccelCount = 0;
+  if (tftEnabled) showGCalScreen();
+}
+
+static void gCalFail(const char *msg) {
+  gCalState = GCAL_FAIL;
+  gCalMsg = msg;
+  gCalHoldUntil = millis() + 2000;
+  if (tftEnabled) showGCalScreen();
+}
+
+static void gCalSucceed() {
+  GVec fwd = gNorm(gRemoveUp(gAccelSum));
+  if (gLen(fwd) < 0.5f) {
+    gCalFail("No clear acceleration");
+    return;
+  }
+  fwdHat = fwd;
+  gCalValid = true;
+  saveGCal();
+  gCalState = GCAL_DONE;
+  gCalMsg = "Saved";
+  gCalHoldUntil = millis() + 2000;
+  if (tftEnabled) showGCalScreen();
+}
+
+static void gCalClear() {
+  gCalValid = false;
+  gCalState = GCAL_IDLE;
+  gCalMsg = "Not calibrated";
+  saveGCal();
+  restoreGaugeFace();
+}
+
+static float gSpread() {
+  float dx = gStillMax.x - gStillMin.x;
+  float dy = gStillMax.y - gStillMin.y;
+  float dz = gStillMax.z - gStillMin.z;
+  float s = dx;
+  if (dy > s) s = dy;
+  if (dz > s) s = dz;
+  return s;
+}
+
+static void gCalNoteStill(GVec a) {
+  if (gStillCount == 0) {
+    gStillMin = a;
+    gStillMax = a;
+  } else {
+    if (a.x < gStillMin.x) gStillMin.x = a.x;
+    if (a.y < gStillMin.y) gStillMin.y = a.y;
+    if (a.z < gStillMin.z) gStillMin.z = a.z;
+    if (a.x > gStillMax.x) gStillMax.x = a.x;
+    if (a.y > gStillMax.y) gStillMax.y = a.y;
+    if (a.z > gStillMax.z) gStillMax.z = a.z;
+  }
+  gStillSum.x += a.x;
+  gStillSum.y += a.y;
+  gStillSum.z += a.z;
+  gStillCount++;
+}
+
+void serviceGCal(float ax, float ay, float az) {
+  uint8_t cmd = gCalCmd;
+  if (cmd) {
+    gCalCmd = 0;
+    if (cmd == 1) gCalBeginStill();
+    else if (cmd == 2) {
+      gCalState = GCAL_IDLE;
+      gCalMsg = gCalValid ? "Calibrated" : "Not calibrated";
+      restoreGaugeFace();
+    } else if (cmd == 3) {
+      gCalClear();
+    }
+  }
+
+  if (gCalState == GCAL_DONE || gCalState == GCAL_FAIL) {
+    if ((long)(millis() - gCalHoldUntil) >= 0) {
+      gCalState = GCAL_IDLE;
+      gCalMsg = gCalValid ? "Calibrated" : "Not calibrated";
+      restoreGaugeFace();
+    }
+    return;
+  }
+
+  GVec a = {ax, ay, az};
+  if (gCalState == GCAL_STILL) {
+    float mag = gLen(a);
+    if (mag < 0.80f || mag > 1.20f || (gStillCount > 0 && gSpread() > 0.15f)) {
+      gCalResetStill();
+    }
+    if (mag >= 0.80f && mag <= 1.20f) {
+      gCalNoteStill(a);
+      if (gSpread() > 0.15f) {
+        gCalResetStill();
+      } else if (gStillCount >= 15) {
+        gHat = gNorm({gStillSum.x / gStillCount, gStillSum.y / gStillCount, gStillSum.z / gStillCount});
+        gCalBeginAccel();
+      }
+    }
+    if (gCalState == GCAL_STILL && (long)(millis() - gCalDeadline) >= 0) {
+      gCalFail("Car not still");
+    }
+  } else if (gCalState == GCAL_ACCEL) {
+    GVec h = gRemoveUp(a);
+    float hm = gLen(h);
+    if (hm >= 0.20f) {
+      if (gAccelCount == 0) {
+        gAccelSum = h;
+        gAccelCount = 1;
+      } else {
+        GVec dir = gNorm(h);
+        GVec meanDir = gNorm(gAccelSum);
+        if (gDot(dir, meanDir) < 0.866f) {
+          gAccelSum = h;
+          gAccelCount = 1;
+        } else {
+          gAccelSum.x += h.x;
+          gAccelSum.y += h.y;
+          gAccelSum.z += h.z;
+          gAccelCount++;
+        }
+      }
+      if (gAccelCount >= 8 && gLen(gAccelSum) / gAccelCount >= 0.20f) {
+        gCalSucceed();
+      }
+    }
+    if (gCalState == GCAL_ACCEL && (long)(millis() - gCalDeadline) >= 0) {
+      gCalFail("No acceleration");
+    }
+  }
 }
 
 // ----- Setup&Loop -----
@@ -1018,6 +1428,10 @@ void setup() {
   if (pressSensMvPerBar < 1.0f || pressSensMvPerBar > 1000.0f) {
     pressSensMvPerBar = 400.0f;
   }
+  tempSensType = preferences.getInt("tSens",0);
+  if (tempSensType != 0 && tempSensType != 1) {
+    tempSensType = 0;
+  }
   useImperial = preferences.getBool("uImp",false);
   usePSI = preferences.getBool("uPSI",false);
   invertOutput = preferences.getBool("invrt",false);
@@ -1026,7 +1440,12 @@ void setup() {
   bright = preferences.getInt("bright",100);
   dragTime = preferences.getULong("dragTime",0);
   tftEnabled = preferences.getBool("tftOn", true);
+  tftRotation = preferences.getUChar("tftRot", 0);
+  if (tftRotation > 3) {
+    tftRotation = 0;
+  }
   preferences.end();
+  loadGCal();
   //Mount LittleFS + open this boot's ride log
   setupLogger();
   //Brightness pin
@@ -1035,7 +1454,6 @@ void setup() {
   setupGPS();
   //Init TFT
   tft.begin();
-  tft.setRotation(2); //Adjust rotation if needed
   applyTftPower();
   //Init ADC
   if (!ads.begin()) {
@@ -1085,7 +1503,7 @@ void loop(void) {
     clearDragOverlayAndResume();
   }
 
-  if(gpsReady && dragEna && dragShowUntil == 0) {
+  if(!gCalBusy() && gpsReady && dragEna && dragShowUntil == 0) {
     DnowSpeed = gps.speed.kmph();
     if(DlastSpeed < 2 && DnowSpeed >= 2 && dragStart == 0) {
       dragStart = millis();
@@ -1115,11 +1533,16 @@ void loop(void) {
   //Update values every 100ms (skip gauge draws while drag result is on screen or TFT off)
   if((millis()-valupdate)>100) {
     tempVal = getTemp(useImperial);
-    pressVal = round(getPress(usePSI) * 10) / 10.0;
+    pressVal = getPress(usePSI);
     speedVal = getSpeed(useImperial);
-    fG = myIMU.readFloatAccelZ();
-    sG = myIMU.readFloatAccelX();
-    if (tftEnabled && dragShowUntil == 0) {
+    float ax = myIMU.readFloatAccelX();
+    float ay = myIMU.readFloatAccelY();
+    float az = myIMU.readFloatAccelZ();
+    serviceGCal(ax, ay, az);
+    applyCalibratedG(ax, ay, az);
+    if (gCalBusy()) {
+      updateAlarmOutputs();
+    } else if (tftEnabled && dragShowUntil == 0) {
       drawG(fG,sG);
       drawTemp(tempVal,useImperial);
       drawPress(pressVal,usePSI);
@@ -1154,6 +1577,20 @@ void loop(void) {
     bool loopVar = true, drawRun = true;
     unsigned long debounce = 0;
     int currentMenu = 0, textSide = 75, valueSide = 185, paddValue = 50, paddText = 142, downAmnt = 65;
+    int calSel = 0; // row 8: 0 = G-Cali, 1 = Save
+    // Draws "G-Cali   Save" row; sel marks the selected item (-1 none); saveLabel overrides "Save"
+    auto drawCalSave = [&](int y, int sel, const char *saveLabel) {
+      const int gap = 6;     // px between the two boxes: lower = closer
+      const int margin = 4;  // spare px per box so old text is always fully erased
+      int padL = tft.textWidth("> G-Cali <") + margin;
+      int padR = tft.textWidth("> Save <") + margin;
+      int left = 120 - (padL + gap + padR) / 2;  // centre the pair on the screen
+      tft.setTextDatum(MC_DATUM);
+      tft.setTextPadding(padL);
+      tft.drawString(sel == 0 ? "> G-Cali <" : "G-Cali", left + padL / 2, y);
+      tft.setTextPadding(padR);
+      tft.drawString(saveLabel ? saveLabel : (sel == 1 ? "> Save <" : "Save"), left + padL + gap + padR / 2, y);
+    };
     if (!tftEnabled) {
       TFT_SET_BL((uint8_t)bright); //temporarily light so menu is visible
     }
@@ -1374,25 +1811,37 @@ void loop(void) {
           tft.setTextPadding(paddText);
           tft.drawString("Brightness:", textSide, downAmnt+(17*(currentMenu)));
           currentMenu++;
-          tft.drawString("> Save <", textSide, downAmnt+(17*(currentMenu)));
-          tft.setTextPadding(paddValue);
+          calSel = 0;
+          drawCalSave(downAmnt+(17*currentMenu), calSel, nullptr);
           while(digitalRead(settA) == LOW && !drawRun){delay(10);};
         }
       }
-      if(currentMenu == 8) { //save
-        if(digitalRead(settB) == LOW) {
-          tft.setTextPadding(paddValue);
-          tft.drawString("......", valueSide, downAmnt+(17*currentMenu));
-          saveSettings();
-          delay(200);
-          tft.drawString("Saved", valueSide, downAmnt+(17*currentMenu));
-          while(digitalRead(settB) == LOW){delay(10);};
+      if(currentMenu == 8) { //G-Cali / save
+        int rowY = downAmnt+(17*currentMenu);
+        if(digitalRead(settB) == LOW && !drawRun) {
+          if(calSel == 0) {
+            while(digitalRead(settB) == LOW){delay(10);};
+            gCalCmd = 1; // main loop runs the gyro calibration
+            loopVar = false;
+          } else {
+            drawCalSave(rowY, calSel, ".....");
+            saveSettings();
+            delay(200);
+            drawCalSave(rowY, calSel, "Saved");
+            while(digitalRead(settB) == LOW){delay(10);};
+          }
         }
-        if(digitalRead(settA) == LOW || drawRun) {
-          tft.setTextPadding(paddText);
-          tft.drawString("Save", textSide, downAmnt+(17*currentMenu));
-          currentMenu++;
-          tft.drawString("> Exit <", 120, downAmnt+(17*currentMenu));
+        if(loopVar && (digitalRead(settA) == LOW || drawRun)) {
+          if(calSel == 0 && !drawRun) {
+            calSel = 1;
+            drawCalSave(rowY, calSel, nullptr);
+          } else {
+            drawCalSave(rowY, -1, nullptr);
+            calSel = 0;
+            currentMenu++;
+            tft.setTextPadding(paddText);
+            tft.drawString("> Exit <", 120, downAmnt+(17*currentMenu));
+          }
           while(digitalRead(settA) == LOW && !drawRun){delay(10);};
         }
       }
